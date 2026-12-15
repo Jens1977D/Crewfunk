@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Crew-Funk</title>
+<style>
+:root{--bg:#0b1d2e;--card:#14304a;--fg:#f2f7fb;--mut:#9db4c8;--ok:#2ecc71;--warn:#ffb020;--bad:#ff5c5c;--acc:#2f9bff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.4 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom)}
+main{max-width:480px;margin:0 auto;padding:16px 0 32px}
+h1{font-size:26px;margin:8px 0 4px}
+p.sub{color:var(--mut);margin:0 0 20px}
+.card{background:var(--card);border-radius:16px;padding:16px;margin:14px 0}
+button{font:inherit;font-weight:600;color:#fff;background:var(--acc);border:0;border-radius:14px;padding:16px;width:100%;margin:6px 0;touch-action:manipulation}
+button.sec{background:#2a4a68}
+button:disabled{opacity:.4}
+.hidden{display:none!important}
+.qr{background:#fff;border-radius:12px;padding:6px;margin:12px 0}
+.qr svg{width:100%;height:auto;display:block}
+video{width:100%;border-radius:12px;background:#000}
+textarea{width:100%;min-height:70px;border-radius:10px;border:0;padding:10px;font:12px monospace;background:#0b1d2e;color:var(--fg)}
+.step{color:var(--mut);font-size:15px}
+.dot{display:inline-block;width:12px;height:12px;border-radius:50%;background:var(--warn);margin-right:8px;vertical-align:middle}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}
+#ptt{height:190px;font-size:24px;background:#c0392b;border-radius:24px;user-select:none;-webkit-user-select:none}
+#ptt.live{background:var(--ok);color:#06240f}
+.row{display:flex;gap:10px}.row button{flex:1}
+.seg button{background:#2a4a68}.seg button.on{background:var(--acc)}
+small{color:var(--mut)}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<h1>⚓ Crew-Funk</h1>
+<p class="sub">Sprechfunk für zwei Handys an Bord, mit AirPods oder jedem Kopfhörer.</p>
+
+<section id="start" class="card">
+  <button id="btnHost">Ich bin Skipper: Verbindung starten</button>
+  <button id="btnJoin" class="sec">Ich bin Crew: Beitreten</button>
+  <small>Beide Handys müssen im selben WLAN sein, z. B. im Persönlichen Hotspot eines der beiden. Internet wird nicht gebraucht. Kopfhörer vorher verbinden.</small>
+</section>
+
+<section id="pair" class="card hidden">
+  <div id="pairTitle" style="font-weight:700"></div>
+  <p id="pairStep" class="step"></p>
+  <div id="qrBox" class="qr hidden"></div>
+  <details id="txtBox" class="hidden"><summary>Als Text statt QR-Code</summary>
+    <textarea id="codeOut" readonly></textarea>
+    <button class="sec" id="btnCopy">Text kopieren</button>
+  </details>
+  <button id="btnScan" class="hidden">Code des anderen Handys scannen</button>
+  <video id="cam" class="hidden" playsinline muted></video>
+  <details id="pasteBox" class="hidden"><summary>Code als Text einfügen</summary>
+    <textarea id="codeIn" placeholder="Code hier einfügen"></textarea>
+    <button class="sec" id="btnPaste">Code übernehmen</button>
+  </details>
+  <button class="sec" id="btnAbort">Abbrechen</button>
+</section>
+
+<section id="call" class="card hidden">
+  <div><span id="dot" class="dot"></span><span id="status">Verbinde …</span></div>
+  <div class="row seg" style="margin-top:12px">
+    <button id="mOpen" class="on">Offen sprechen</button>
+    <button id="mPtt">Push-to-Talk</button>
+  </div>
+  <button id="ptt" class="hidden">Gedrückt halten zum Sprechen</button>
+  <button id="btnMute" class="sec">Mikrofon stumm schalten</button>
+  <button id="btnEnd" class="sec">Beenden</button>
+  <small>Bildschirm bleibt an, App im Vordergrund lassen. Wenn nichts zu hören ist, einmal auf den Bildschirm tippen.</small>
+</section>
+<audio id="rem" autoplay playsinline></audio>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+let pc, mic, role, wake, scanning = false, camStream, muted = false, mode = 'open';
+
+const show = id => ['start','pair','call'].forEach(s => $(s).classList.toggle('hidden', s !== id));
+
+// ---- Codierung der Verbindungsdaten (gzip + base64url, klein genug fuer QR) ----
+const b64 = u8 => btoa(String.fromCharCode(...u8)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const unb64 = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0));
+async function pipe(data, stream){
+  const r = new Response(new Blob([data]).stream().pipeThrough(stream));
+  return new Uint8Array(await r.arrayBuffer());
+}
+async function encode(desc){
+  const json = JSON.stringify({t: desc.type, s: desc.sdp});
+  if (window.CompressionStream) return 'C1:' + b64(await pipe(json, new CompressionStream('gzip')));
+  return 'R1:' + b64(new TextEncoder().encode(json));
+}
+async function decode(txt){
+  txt = txt.trim();
+  const k = txt.slice(0,3), body = txt.slice(3);
+  let json;
+  if (k === 'C1:') json = new TextDecoder().decode(await pipe(unb64(body), new DecompressionStream('gzip')));
+  else if (k === 'R1:') json = new TextDecoder().decode(unb64(body));
+  else throw new Error('Unbekannter Code');
+  const o = JSON.parse(json);
+  return {type: o.t, sdp: o.s};
+}
+
+// ---- WebRTC ----
+async function getMic(){
+  mic = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
+}
+function makePC(){
+  pc = new RTCPeerConnection({iceServers: []});
+  mic.getTracks().forEach(t => pc.addTrack(t, mic));
+  pc.ontrack = e => { $('rem').srcObject = e.streams[0]; $('rem').play().catch(()=>{}); };
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState;
+    if (s === 'connected'){ setStatus('Verbunden', 'ok'); enterCall(); }
+    else if (s === 'connecting') setStatus('Verbinde …');
+    else if (s === 'disconnected') setStatus('Verbindung unterbrochen …', 'warn');
+    else if (s === 'failed' || s === 'closed') setStatus('Getrennt. Beenden und neu verbinden.', 'bad');
+  };
+}
+function waitIce(){
+  return new Promise(res => {
+    if (pc.iceGatheringState === 'complete') return res();
+    const done = () => { pc.removeEventListener('icegatheringstatechange', ch); res(); };
+    const ch = () => { if (pc.iceGatheringState === 'complete') done(); };
+    pc.addEventListener('icegatheringstatechange', ch);
+    setTimeout(done, 4000);
+  });
+}
+function setStatus(t, k){
+  $('status').textContent = t;
+  $('dot').className = 'dot' + (k === 'ok' ? ' ok' : k === 'bad' ? ' bad' : '');
+}
+
+// ---- QR ----
+function showCode(code){
+  const qr = qrcode(0, 'L'); qr.addData(code); qr.make();
+  $('qrBox').innerHTML = qr.createSvgTag({cellSize: 3, margin: 2, scalable: true});
+  $('qrBox').classList.remove('hidden');
+  $('codeOut').value = code;
+  $('txtBox').classList.remove('hidden');
+}
+function hideCode(){ $('qrBox').classList.add('hidden'); $('txtBox').classList.add('hidden'); }
+
+async function startScan(handler){
+  try{
+    camStream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+  }catch(e){ alert('Kamera nicht erlaubt. Nutze stattdessen "Code als Text einfügen".'); return; }
+  const v = $('cam'); v.srcObject = camStream; v.classList.remove('hidden'); await v.play();
+  scanning = true;
+  const c = document.createElement('canvas'), ctx = c.getContext('2d', {willReadFrequently:true});
+  const tick = async () => {
+    if (!scanning) return;
+    if (v.videoWidth){
+      c.width = v.videoWidth; c.height = v.videoHeight;
+      ctx.drawImage(v, 0, 0);
+      const img = ctx.getImageData(0, 0, c.width, c.height);
+      const r = jsQR(img.data, c.width, c.height);
+      if (r && r.data){ stopScan(); try{ await handler(r.data); }catch(e){ alert('Code ungültig: ' + e.message); } return; }
+    }
+    requestAnimationFrame(tick);
+  };
+  tick();
+}
+function stopScan(){
+  scanning = false;
+  if (camStream) camStream.getTracks().forEach(t => t.stop());
+  camStream = null; $('cam').classList.add('hidden');
+}
+
+// ---- Ablauf Skipper ----
+$('btnHost').onclick = async () => {
+  role = 'host'; $('rem').play().catch(()=>{});
+  try{ await getMic(); }catch(e){ alert('Mikrofon nicht erlaubt.'); return; }
+  show('pair'); $('pairTitle').textContent = 'Skipper: Schritt 1 von 2';
+  $('pairStep').textContent = 'Code wird erzeugt …';
+  makePC();
+  const off = await pc.createOffer(); await pc.setLocalDescription(off); await waitIce();
+  showCode(await encode(pc.localDescription));
+  $('pairStep').textContent = 'Zeige diesen Code dem anderen Handy (Crew → Beitreten → scannen). Danach unten den Antwort-Code der Crew scannen.';
+  $('btnScan').classList.remove('hidden'); $('pasteBox').classList.remove('hidden');
+  $('btnScan').onclick = () => startScan(onAnswer);
+  $('btnPaste').onclick = () => onAnswer($('codeIn').value).catch(e => alert('Code ungültig: ' + e.message));
+};
+async function onAnswer(txt){
+  await pc.setRemoteDescription(await decode(txt));
+  $('pairStep').textContent = 'Verbinde …';
+}
+
+// ---- Ablauf Crew ----
+$('btnJoin').onclick = async () => {
+  role = 'guest'; $('rem').play().catch(()=>{});
+  try{ await getMic(); }catch(e){ alert('Mikrofon nicht erlaubt.'); return; }
+  show('pair'); $('pairTitle').textContent = 'Crew: Schritt 1 von 2';
+  $('pairStep').textContent = 'Scanne den Code vom Skipper-Handy.';
+  hideCode(); $('btnScan').classList.remove('hidden'); $('pasteBox').classList.remove('hidden');
+  $('btnScan').onclick = () => startScan(onOffer);
+  $('btnPaste').onclick = () => onOffer($('codeIn').value).catch(e => alert('Code ungültig: ' + e.message));
+};
+async function onOffer(txt){
+  const offer = await decode(txt);
+  makePC();
+  await pc.setRemoteDescription(offer);
+  const ans = await pc.createAnswer(); await pc.setLocalDescription(ans); await waitIce();
+  $('btnScan').classList.add('hidden'); $('pasteBox').classList.add('hidden');
+  $('pairTitle').textContent = 'Crew: Schritt 2 von 2';
+  $('pairStep').textContent = 'Zeige diesen Antwort-Code dem Skipper-Handy. Es verbindet sich dann automatisch.';
+  showCode(await encode(pc.localDescription));
+}
+
+// ---- Gespraech ----
+async function enterCall(){
+  stopScan(); show('call');
+  $('rem').play().catch(()=>{});
+  try{ if (navigator.wakeLock) wake = await navigator.wakeLock.request('screen'); }catch(e){}
+  applyMic();
+}
+function applyMic(){
+  const on = mode === 'open' && !muted;
+  mic && mic.getAudioTracks().forEach(t => t.enabled = on);
+  $('btnMute').textContent = muted ? 'Mikrofon wieder einschalten' : 'Mikrofon stumm schalten';
+  $('mOpen').classList.toggle('on', mode === 'open'); $('mPtt').classList.toggle('on', mode === 'ptt');
+  $('ptt').classList.toggle('hidden', mode !== 'ptt');
+  $('btnMute').classList.toggle('hidden', mode === 'ptt');
+}
+$('mOpen').onclick = () => { mode = 'open'; applyMic(); };
+$('mPtt').onclick = () => { mode = 'ptt'; applyMic(); };
+$('btnMute').onclick = () => { muted = !muted; applyMic(); };
+const pttOn = e => { e.preventDefault(); mic.getAudioTracks().forEach(t => t.enabled = true); $('ptt').classList.add('live'); $('ptt').textContent = 'Du sprichst …'; };
+const pttOff = e => { e.preventDefault(); mic.getAudioTracks().forEach(t => t.enabled = false); $('ptt').classList.remove('live'); $('ptt').textContent = 'Gedrückt halten zum Sprechen'; };
+['pointerdown','touchstart'].forEach(ev => $('ptt').addEventListener(ev, pttOn, {passive:false}));
+['pointerup','pointercancel','pointerleave','touchend','touchcancel'].forEach(ev => $('ptt').addEventListener(ev, pttOff, {passive:false}));
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'visible' && pc && pc.connectionState === 'connected' && navigator.wakeLock){
+    try{ wake = await navigator.wakeLock.request('screen'); }catch(e){}
+  }
+});
+
+function reset(){
+  stopScan();
+  if (pc) pc.close(); pc = null;
+  if (mic) mic.getTracks().forEach(t => t.stop()); mic = null;
+  if (wake) wake.release().catch(()=>{}); wake = null;
+  muted = false; mode = 'open';
+  hideCode(); $('btnScan').classList.add('hidden'); $('pasteBox').classList.add('hidden');
+  $('codeIn').value = ''; setStatus('Verbinde …');
+  show('start');
+}
+$('btnAbort').onclick = reset; $('btnEnd').onclick = reset;
+$('btnCopy').onclick = () => navigator.clipboard.writeText($('codeOut').value).catch(()=>{});
+</script>
+</body>
+</html>
