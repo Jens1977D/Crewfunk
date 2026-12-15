@@ -83,7 +83,7 @@ const show = id => ['start','pair','call'].forEach(s => $(s).classList.toggle('h
 
 // ---- Codierung der Verbindungsdaten (gzip + base64url, klein genug fuer QR) ----
 const b64 = u8 => btoa(String.fromCharCode(...u8)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-const unb64 = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0));
+const unb64 = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/').replace(/=+$/,'')), c => c.charCodeAt(0));
 async function pipe(data, stream){
   const r = new Response(new Blob([data]).stream().pipeThrough(stream));
   return new Uint8Array(await r.arrayBuffer());
@@ -94,8 +94,12 @@ async function encode(desc){
   return 'R1:' + b64(new TextEncoder().encode(json));
 }
 async function decode(txt){
-  txt = txt.trim();
-  const k = txt.slice(0,3), body = txt.slice(3);
+  const m = txt.match(/[CR]1:/);
+  if (!m) throw new Error('Code beginnt nicht mit C1:');
+  txt = txt.slice(m.index).replace(/\s+/g, '');
+  const k = txt.slice(0,3);
+  let body = txt.slice(3).replace(/[^A-Za-z0-9_-]/g, '');
+  while (body.length % 4) body += '=';
   let json;
   if (k === 'C1:') json = new TextDecoder().decode(await pipe(unb64(body), new DecompressionStream('gzip')));
   else if (k === 'R1:') json = new TextDecoder().decode(unb64(body));
